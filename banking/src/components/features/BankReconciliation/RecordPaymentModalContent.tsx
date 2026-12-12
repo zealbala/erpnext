@@ -263,14 +263,17 @@ const PaymentEntryForm = ({ selectedTransaction, selectedBankAccount }: { select
 
     const isWithdrawal = (selectedTransaction.withdrawal && selectedTransaction.withdrawal > 0) ? true : false
 
+    // Without a party from a rule, use the party already set on the Bank Transaction (automatic party matching or set by hand)
+    const usePartyFromTransaction = !rule?.party && !!(selectedTransaction.party_type && selectedTransaction.party)
+
     const form = useForm<PaymentEntry>({
         defaultValues: {
             payment_type: isWithdrawal ? 'Pay' : 'Receive',
             bank_account: selectedTransaction.bank_account,
             company: selectedTransaction?.company,
             // If the money is paid, it's usually to a supplier. If it's received, it's usually from a customer
-            party_type: rule?.party_type ?? (isWithdrawal ? 'Supplier' : 'Customer'),
-            party: rule?.party ?? '',
+            party_type: usePartyFromTransaction ? selectedTransaction.party_type : (rule?.party_type ?? (isWithdrawal ? 'Supplier' : 'Customer')),
+            party: usePartyFromTransaction ? selectedTransaction.party : (rule?.party ?? ''),
             // If the transaction is a withdrawal, set the paid from to the selected bank account
             paid_from: isWithdrawal ? selectedBankAccount.account : (rule?.account ?? ''),
             // If the transaction is a deposit, set the paid to to the selected bank account
@@ -299,13 +302,36 @@ const PaymentEntryForm = ({ selectedTransaction, selectedBankAccount }: { select
 
     }, [rule, setUnpaidInvoiceOpen])
 
+    const { call, file: frappeFile } = useContext(FrappeContext) as FrappeConfig
+
+    useEffect(() => {
+        // A party prefilled from the Bank Transaction needs its name and account, as when it is picked by hand
+        if (!usePartyFromTransaction) {
+            return
+        }
+        call.get('erpnext.accounts.doctype.payment_entry.payment_entry.get_party_details', {
+            company: selectedTransaction.company,
+            party_type: selectedTransaction.party_type,
+            party: selectedTransaction.party,
+            date: today()
+        }).then((res) => {
+            form.setValue('party_name', res.message.party_name)
+            if (isWithdrawal) {
+                form.setValue('paid_to', res.message.party_account)
+            } else {
+                form.setValue('paid_from', res.message.party_account)
+            }
+            setUnpaidInvoiceOpen(true)
+        })
+        // Only once, for the party the form opened with
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [])
+
     const { call: createPaymentEntry, loading, error, isCompleted } = useFrappePostCall<{ message: { transaction: BankTransaction, payment_entry: PaymentEntry } }>('erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool.create_payment_entry_and_reconcile')
 
     const setBankRecUnreconcileModalAtom = useSetAtom(bankRecUnreconcileModalAtom)
 
     const addToActionLog = useUpdateActionLog()
-
-    const { file: frappeFile } = useContext(FrappeContext) as FrappeConfig
 
     const [isUploading, setIsUploading] = useState(false)
     const { uploadProgress, startTracking, updateFileProgress, resetProgress } = useMultiFileUploadProgress()
