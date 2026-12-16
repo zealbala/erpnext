@@ -1,7 +1,7 @@
 import frappe
 from frappe import _, bold
 from frappe.query_builder.functions import Sum
-from frappe.utils import flt, format_datetime, get_datetime
+from frappe.utils import flt, format_datetime, get_datetime, now_datetime
 
 from erpnext.stock.serial_batch_bundle.availability.batches import (
 	get_auto_batch_nos,
@@ -142,20 +142,82 @@ class BundleBatchStock:
 
 		batchwise_entries = self.get_available_qty_from_sabb(posting_datetime)
 		batchwise_entries.extend(self.get_available_qty_from_stock_ledger(posting_datetime))
+		batchwise_entries.extend(self.get_unposted_inward_qty_of_voucher(posting_datetime))
 		batchwise_entries = sorted(
 			batchwise_entries,
 			key=lambda x: (get_datetime(x.get("posting_datetime")), get_datetime(x.get("creation"))),
 		)
 
 		precision = frappe.get_precision("Serial and Batch Entry", "qty")
-		for row in batchwise_entries:
+		voucher_batches = set()
+		for index, row in enumerate(batchwise_entries):
 			available_qty[row.batch_no] = flt(available_qty.get(row.batch_no)) + flt(row.qty)
-			if flt(available_qty[row.batch_no], precision) < 0:
-				self.throw_negative_batch(
-					row.batch_no, available_qty[row.batch_no], precision, row.posting_datetime
-				)
+			voucher_batches.add(row.batch_no)
+
+			# the rows of one voucher are posted together, the stock between them never exists
+			next_row = batchwise_entries[index + 1] if index + 1 < len(batchwise_entries) else None
+			if self.is_same_voucher(row, next_row):
+				continue
+
+			for batch_no in voucher_batches:
+				if flt(available_qty[batch_no], precision) < 0:
+					self.throw_negative_batch(
+						batch_no, available_qty[batch_no], precision, row.posting_datetime
+					)
+
+			voucher_batches.clear()
 
 		return available_qty
+
+	@staticmethod
+	def is_same_voucher(row, next_row):
+		if not next_row or not row.get("voucher_no"):
+			return False
+
+		return (
+			row.get("voucher_type") == next_row.get("voucher_type")
+			and row.get("voucher_no") == next_row.get("voucher_no")
+			and get_datetime(row.get("posting_datetime")) == get_datetime(next_row.get("posting_datetime"))
+		)
+
+	def get_unposted_inward_qty_of_voucher(self, posting_datetime):
+		"""Inward rows of this voucher whose bundles are submitted after this outward bundle."""
+		if not posting_datetime or not self.doc.voucher_no or self.doc.docstatus != 1:
+			return []
+
+		bundle = frappe.qb.DocType("Serial and Batch Bundle")
+		child = frappe.qb.DocType("Serial and Batch Entry")
+		entries = (
+			frappe.qb.from_(bundle)
+			.inner_join(child)
+			.on(child.parent == bundle.name)
+			.select(child.batch_no, child.qty)
+			.where(
+				(bundle.voucher_type == self.doc.voucher_type)
+				& (bundle.voucher_no == self.doc.voucher_no)
+				& (bundle.item_code == self.doc.item_code)
+				& (bundle.warehouse == self.doc.warehouse)
+				& (bundle.type_of_transaction == "Inward")
+				& (bundle.docstatus == 0)
+				& (bundle.is_cancelled == 0)
+				& (child.batch_no.isin(self.get_unique_batch_nos()))
+			)
+			.run(as_dict=True)
+		)
+
+		creation = now_datetime()
+		for d in entries:
+			d.update(
+				{
+					"qty": abs(flt(d.qty)),
+					"posting_datetime": posting_datetime,
+					"creation": creation,
+					"voucher_type": self.doc.voucher_type,
+					"voucher_no": self.doc.voucher_no,
+				}
+			)
+
+		return entries
 
 	def get_batchwise_qty_before(self, posting_datetime):
 		available_qty = frappe._dict()
@@ -181,7 +243,9 @@ class BundleBatchStock:
 
 	def get_available_qty_from_stock_ledger(self, posting_datetime=None):
 		query, sle = self.get_batch_query_from_stock_ledger()
-		query = query.select(sle.actual_qty.as_("qty"), sle.posting_datetime, sle.creation)
+		query = query.select(
+			sle.actual_qty.as_("qty"), sle.posting_datetime, sle.creation, sle.voucher_type, sle.voucher_no
+		)
 		if posting_datetime:
 			query = query.where(sle.posting_datetime >= posting_datetime)
 
@@ -189,7 +253,14 @@ class BundleBatchStock:
 
 	def get_available_qty_from_sabb(self, posting_datetime=None):
 		query, child = self.get_batch_query_from_sabb()
-		query = query.select(child.qty, child.posting_datetime, child.creation, child.parent)
+		query = query.select(
+			child.qty,
+			child.posting_datetime,
+			child.creation,
+			child.parent,
+			child.voucher_type,
+			child.voucher_no,
+		)
 		if posting_datetime:
 			query = query.where(child.posting_datetime >= posting_datetime)
 
