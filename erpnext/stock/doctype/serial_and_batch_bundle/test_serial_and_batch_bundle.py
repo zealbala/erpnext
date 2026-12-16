@@ -723,7 +723,7 @@ class TestSerialandBatchBundle(ERPNextTestSuite):
 			for call in queries.call_args_list
 			if len(call.args) > 1 and isinstance(call.args[1], dict) and batch_no in call.args[1].values()
 		]
-		self.assertEqual(batch_counts, [1, 1, 1, 1])
+		self.assertEqual(batch_counts, [1, 1, 1, 1, 1])
 
 	def test_saving_draft_bundle_keeps_changed_and_removed_entries(self):
 		item_code = make_item(
@@ -2759,6 +2759,125 @@ class TestSerialandBatchBundle(ERPNextTestSuite):
 		issue.reload()
 		issue.submit()
 		self.assertEqual(issue.docstatus, 1)
+
+	def _make_batch_entry(self, item_code, batch_no, qty, days, time, is_inward=True, **kwargs):
+		warehouse = "_Test Warehouse - _TC"
+		return make_stock_entry(
+			item_code=item_code,
+			qty=qty,
+			rate=100,
+			target=warehouse if is_inward else None,
+			source=None if is_inward else warehouse,
+			use_serial_batch_fields=True,
+			batch_no=batch_no,
+			posting_date=add_days(today(), days),
+			posting_time=time,
+			**kwargs,
+		)
+
+	def _setup_batch_with_ballast(self, item_code, prefix):
+		"""Return a batch to test. Another batch keeps the item's own stock positive."""
+		ballast_batch, batch_no = self._setup_negative_batch_item(
+			item_code, [f"{prefix}-BALLAST-001", f"{prefix}-BATCH-001"]
+		)
+		self._make_batch_entry(item_code, ballast_batch, 1000, -10, "10:00:00")
+		return batch_no
+
+	def _make_repack_of_batch_into_itself(self, item_code, batch_no, qty, days, time):
+		warehouse = "_Test Warehouse - _TC"
+		row = {
+			"item_code": item_code,
+			"qty": qty,
+			"basic_rate": 100,
+			"batch_no": batch_no,
+			"use_serial_batch_fields": 1,
+		}
+		return frappe.get_doc(
+			{
+				"doctype": "Stock Entry",
+				"purpose": "Repack",
+				"stock_entry_type": "Repack",
+				"company": "_Test Company",
+				"posting_date": add_days(today(), days),
+				"posting_time": time,
+				"set_posting_time": 1,
+				"items": [
+					{**row, "s_warehouse": warehouse},
+					{**row, "t_warehouse": warehouse, "is_finished_item": 1},
+				],
+			}
+		).insert()
+
+	def test_backdated_repack_of_batch_into_itself_is_not_negative(self):
+		item_code = "Test Backdated Repack Same Batch Item"
+		batch_no = self._setup_batch_with_ballast(item_code, "TBRSB")
+
+		self._make_batch_entry(item_code, batch_no, 10, -3, "10:00:00")
+		self._make_batch_entry(item_code, batch_no, 5, -2, "10:00:00")
+		self._make_batch_entry(item_code, batch_no, 15, -2, "11:00:00", is_inward=False)
+
+		# the batch goes 10 -> 10 -> 15 -> 0, it is never negative
+		repack = self._make_repack_of_batch_into_itself(item_code, batch_no, 10, -3, "11:00:00")
+		repack.submit()
+		self.assertEqual(repack.docstatus, 1)
+
+	def test_backdated_issue_before_repack_of_batch_into_itself_is_not_negative(self):
+		item_code = "Test Issue Before Repack Same Batch Item"
+		batch_no = self._setup_batch_with_ballast(item_code, "TIBRSB")
+
+		self._make_batch_entry(item_code, batch_no, 10, -3, "10:00:00")
+		self._make_repack_of_batch_into_itself(item_code, batch_no, 10, -3, "12:00:00").submit()
+
+		# the batch goes 10 -> 6 -> 6, the repack's outward row alone must not count as a stock level
+		issue = self._make_batch_entry(item_code, batch_no, 4, -3, "11:00:00", is_inward=False)
+		self.assertEqual(issue.docstatus, 1)
+
+	def test_backdated_issue_cannot_make_repack_of_batch_into_itself_negative(self):
+		from erpnext.stock.stock_ledger import NegativeStockError
+
+		item_code = "Test Issue Before Short Repack Item"
+		batch_no = self._setup_batch_with_ballast(item_code, "TIBSR")
+
+		self._make_batch_entry(item_code, batch_no, 10, -3, "10:00:00")
+		self._make_repack_of_batch_into_itself(item_code, batch_no, 10, -3, "12:00:00").submit()
+		self._make_batch_entry(item_code, batch_no, 8, -2, "10:00:00", is_inward=False)
+
+		# the batch would go 10 -> 6 -> 6 -> -2
+		issue = self._make_batch_entry(
+			item_code, batch_no, 4, -3, "11:00:00", is_inward=False, do_not_submit=True
+		)
+		self.assertRaises(NegativeStockError, issue.submit)
+
+	def test_backdated_repack_cannot_make_future_batch_stock_negative(self):
+		from erpnext.stock.stock_ledger import NegativeStockError
+
+		item_code = "Test Backdated Short Repack Item"
+		batch_no = self._setup_batch_with_ballast(item_code, "TBSR")
+
+		self._make_batch_entry(item_code, batch_no, 10, -3, "10:00:00")
+		self._make_batch_entry(item_code, batch_no, 10, -2, "10:00:00", is_inward=False)
+
+		# the repack gives back 6 of the 10 it takes, so the batch would go 10 -> 6 -> -4
+		repack = self._make_repack_of_batch_into_itself(item_code, batch_no, 10, -3, "11:00:00")
+		repack.items[1].qty = 6
+		repack.save()
+		self.assertRaises(NegativeStockError, repack.submit)
+
+	def test_vouchers_at_the_same_posting_time_are_not_netted(self):
+		from erpnext.stock.stock_ledger import NegativeStockError
+
+		item_code = "Test Same Time Vouchers Batch Item"
+		batch_no = self._setup_batch_with_ballast(item_code, "TSTV")
+
+		self._make_batch_entry(item_code, batch_no, 10, -3, "10:00:00")
+		self._make_batch_entry(item_code, batch_no, 10, -2, "10:00:00", is_inward=False)
+		self._make_batch_entry(item_code, batch_no, 10, -2, "10:00:00")
+
+		# the issue two days ago already takes the whole batch before the receipt at the same time
+		issue = self._make_batch_entry(
+			item_code, batch_no, 4, -3, "11:00:00", is_inward=False, do_not_submit=True
+		)
+		self.assertRaises(NegativeStockError, issue.submit)
 
 	def test_batch_quantity_check_sums_entries_before_posting_time(self):
 		item_code = "Test Batch Quantity Before Posting Item"
